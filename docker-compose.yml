@@ -1,0 +1,27 @@
+# =============================================================================
+# Whisper - Docker Compose
+# =============================================================================
+# 
+# Usage:
+#   docker-compose up
+#
+# Then open: http://localhost:8501
+# =============================================================================
+
+services:
+  whisper:
+    build: .
+    container_name: whisper
+    ports:
+      - "8501:8501"
+    volumes:
+      # Persist chat history
+      - ./data:/app/data
+      - ./chat_history.json:/app/chat_history.json
+    environment:
+      # Allow connection to LLM on host machine
+      - LLM_HOST=host.docker.internal
+    extra_hosts:
+      # This allows the container to reach localhost services on the host
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
