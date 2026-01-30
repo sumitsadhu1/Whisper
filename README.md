@@ -68,7 +68,7 @@ Whisper needs a local LLM running. Choose one:
 #### Option 1: Docker (Recommended)
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/whisper.git
+git clone https://github.com/Sumsad1/whisper.git
 cd whisper
 docker-compose up
 ```
@@ -78,7 +78,7 @@ Open **http://localhost:8501** in your browser.
 ### Option 2: Mac/Linux
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/whisper.git
+git clone https://github.com/Sumsad1/whisper.git
 cd whisper
 ./install.sh   # One-time setup
 ./run.sh       # Start the app
@@ -87,7 +87,7 @@ cd whisper
 ### Option 3: Windows
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/whisper.git
+git clone https://github.com/Sumsad1/whisper.git
 cd whisper
 install.bat    # One-time setup (double-click)
 run.bat        # Start the app (double-click)
