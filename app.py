@@ -110,9 +110,87 @@ def generate_color_from_temperament(sliders: dict) -> tuple[str, str]:
 
 CHAT_SAVE_FILE = Path(__file__).parent / "chat_history.json"
 
+# Image storage - organized by persona
+IMAGES_BASE_DIR = Path.home() / "Whisper" / "images"
+
+
+def get_images_dir(archetype: str) -> Path:
+    """Get image directory for an archetype, creating if needed."""
+    img_dir = IMAGES_BASE_DIR / archetype
+    img_dir.mkdir(parents=True, exist_ok=True)
+    return img_dir
+
+
+def save_image_to_disk(image_bytes: bytes, archetype: str, prompt: str) -> Path:
+    """Auto-save generated image to disk."""
+    img_dir = get_images_dir(archetype)
+    # Create filename from timestamp + prompt snippet
+    timestamp = int(time.time())
+    safe_prompt = "".join(c for c in prompt[:30] if c.isalnum() or c in " -_").strip()
+    safe_prompt = safe_prompt.replace(" ", "_")
+    filename = f"{timestamp}_{safe_prompt}.png"
+    filepath = img_dir / filename
+    filepath.write_bytes(image_bytes)
+    
+    # Clear the gallery cache so new image appears
+    get_saved_images_cached.clear()
+    
+    return filepath
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_saved_images_cached(archetype: str = None) -> list:
+    """Get list of saved images with 30s cache to avoid filesystem scans."""
+    images = []
+    if archetype:
+        archetypes = [archetype]
+    else:
+        archetypes = ["sunny", "nova", "spark", "sage", "custom"]
+    
+    for arch in archetypes:
+        img_dir = IMAGES_BASE_DIR / arch
+        if img_dir.exists():
+            for img_path in sorted(img_dir.glob("*.png"), reverse=True):
+                try:
+                    images.append({
+                        "path": str(img_path),  # Convert to string for caching
+                        "archetype": arch,
+                        "name": img_path.stem,
+                        "size": img_path.stat().st_size
+                    })
+                except:
+                    pass
+    return images
+
+
+def get_saved_images(archetype: str = None) -> list:
+    """Wrapper that converts cached paths back to Path objects."""
+    images = get_saved_images_cached(archetype)
+    # Convert string paths back to Path objects
+    return [{**img, "path": Path(img["path"])} for img in images]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_image_bytes_cached(img_path_str: str) -> bytes:
+    """Load image bytes from disk with 5min cache."""
+    try:
+        return Path(img_path_str).read_bytes()
+    except:
+        return None
+
+
+def load_image_bytes(img_path: Path) -> bytes:
+    """Load image bytes with caching."""
+    return load_image_bytes_cached(str(img_path))
+
+
 def save_conversations():
     """Save all chat histories to a JSON file."""
     try:
+        # If incognito mode is enabled, don't save anything
+        if st.session_state.get("incognito_mode", False):
+            return True  # Don't save, but not an error
+        
         data = {
             "chat_histories": st.session_state.chat_histories,
             "archetype": st.session_state.archetype,
@@ -415,13 +493,15 @@ def init_session():
         "connection_checked": False,
         
         # Image generation
-        "pending_image": None,  # {"prompt": str, "msg_idx": int, "personality": str}
+        "pending_image": None,  # {"prompt": str, "archetype": str}
         "generating_image": False,
         "starter_prompt": None,  # For conversation starter buttons
+        "show_image_prompts": False,  # Show image prompts in chat
         
         # Onboarding
         "onboarding_complete": False,
         "show_onboarding": True,
+        "incognito_mode": False,  # When ON, nothing is saved to history
     }
     
     for key, val in defaults.items():
@@ -435,9 +515,9 @@ def init_session():
     
     # Initialize chat histories for each archetype
     if not st.session_state.chat_histories:
-        # Try to load saved conversations first
+        # Try to load saved conversations (unless incognito mode is on)
         saved = load_conversations()
-        if saved and saved.get("chat_histories"):
+        if saved and saved.get("chat_histories") and not st.session_state.get("incognito_mode", False):
             st.session_state.chat_histories = saved["chat_histories"]
             st.session_state.archetype = saved.get("archetype", "friend")
             # Restore custom settings
@@ -548,20 +628,45 @@ def add_message(msg: dict):
     if archetype not in st.session_state.chat_histories:
         st.session_state.chat_histories[archetype] = []
     st.session_state.chat_histories[archetype].append(msg)
+    
+    # Memory management: limit stored images to prevent memory bloat
+    # Keep only last 5 images per archetype
+    cleanup_old_images(archetype, max_images=5)
+
+
+def cleanup_old_images(archetype: str, max_images: int = 5):
+    """Remove old image bytes to prevent memory bloat."""
+    messages = st.session_state.chat_histories.get(archetype, [])
+    
+    # Find all messages with image_bytes
+    image_indices = [i for i, m in enumerate(messages) if m.get("image_bytes")]
+    
+    # If we have more than max_images, remove oldest ones
+    if len(image_indices) > max_images:
+        indices_to_clear = image_indices[:-max_images]  # Keep the newest max_images
+        for idx in indices_to_clear:
+            if "image_bytes" in messages[idx]:
+                del messages[idx]["image_bytes"]
+                # Mark that image was cleared (so UI knows)
+                messages[idx]["image_cleared"] = True
 
 
 # ============================================================================
 # Image Handling
 # ============================================================================
 
+# Pre-compiled regex patterns for performance
+IMAGE_SUGGEST_PATTERN = re.compile(r'\[SUGGEST_IMAGE:\s*([^\]]+)\]', re.IGNORECASE)
+IMAGE_SUGGEST_STREAMING_PATTERN = re.compile(r'\[SUGGEST_IMAGE:[^\]]*\]?', re.IGNORECASE)
+
+
 def extract_image_suggestion(text: str) -> tuple[str, Optional[str]]:
     """Extract image suggestion from response."""
-    pattern = r'\[SUGGEST_IMAGE:\s*([^\]]+)\]'
-    match = re.search(pattern, text, re.IGNORECASE)
+    match = IMAGE_SUGGEST_PATTERN.search(text)
     
     if match:
         prompt = match.group(1).strip()
-        clean_text = re.sub(pattern, '', text, flags=re.IGNORECASE).strip()
+        clean_text = IMAGE_SUGGEST_PATTERN.sub('', text).strip()
         return clean_text, prompt
     
     return text, None
@@ -575,19 +680,42 @@ def view_image_dialog(image_bytes: bytes, prompt: str, filename: str):
     st.download_button("📥 Download", image_bytes, filename, "image/png", use_container_width=True)
 
 
+# Default quality modifiers for all generated images
+IMAGE_QUALITY_SUFFIX = ", photorealistic, high resolution, 8K UHD, sharp focus, professional photography, highly detailed, masterpiece quality"
+IMAGE_NEGATIVE_PROMPT = "blurry, low quality, pixelated, distorted, amateur, poorly drawn, bad anatomy, watermark, text, logo"
+
+
+def enhance_image_prompt(prompt: str) -> str:
+    """Add quality modifiers to image prompt for photorealistic high-res output."""
+    # Avoid duplicating if already enhanced
+    if "photorealistic" in prompt.lower() or "8K" in prompt:
+        return prompt
+    return prompt.strip() + IMAGE_QUALITY_SUFFIX
+
+
 async def generate_image(prompt: str, status_callback) -> tuple[bool, str, Optional[bytes]]:
-    """Generate image via ComfyUI."""
+    """Generate image via ComfyUI with enhanced quality settings."""
     comfyui = st.session_state.comfyui
-    return await comfyui.generate_image(prompt, status_callback)
+    enhanced_prompt = enhance_image_prompt(prompt)
+    return await comfyui.generate_image(enhanced_prompt, status_callback)
 
 
 # ============================================================================
 # Chat Logic
 # ============================================================================
 
-# Memory settings
-MAX_HISTORY_MESSAGES = 20  # Keep last N message pairs (user + assistant)
-MAX_HISTORY_TOKENS = 4000  # Rough token limit for history
+# Memory settings - more aggressive for stability
+MAX_HISTORY_MESSAGES = 20  # Keep last N message pairs in session (user + assistant)
+MAX_HISTORY_TOKENS = 6000  # Token limit for LLM context
+MAX_DISPLAY_MESSAGES = 50  # Max messages to display in UI at once
+
+
+def trim_session_history(archetype: str, max_messages: int = MAX_DISPLAY_MESSAGES):
+    """Trim session state to prevent memory bloat. Old messages are already saved to disk."""
+    messages = st.session_state.chat_histories.get(archetype, [])
+    if len(messages) > max_messages:
+        # Keep only recent messages in session state
+        st.session_state.chat_histories[archetype] = messages[-max_messages:]
 
 
 def build_context_messages(current_messages: list, system_prompt: str, user_input: str) -> list:
@@ -607,13 +735,14 @@ def build_context_messages(current_messages: list, system_prompt: str, user_inpu
         history = history[-(MAX_HISTORY_MESSAGES * 2):]
     
     # Estimate tokens and truncate if needed (rough: 4 chars = 1 token)
+    # Only count actual text content, not image metadata
     total_chars = sum(len(m.get("content", "")) for m in history)
     while total_chars > MAX_HISTORY_TOKENS * 4 and len(history) > 2:
         # Remove oldest pair
         history = history[2:]
         total_chars = sum(len(m.get("content", "")) for m in history)
     
-    # Add history to messages
+    # Add history to messages (only role and content, no image data)
     for msg in history:
         messages.append({
             "role": msg["role"],
@@ -637,6 +766,9 @@ async def send_message(user_input: str, response_placeholder):
         "content": user_input
     })
     
+    full_response = ""
+    stream_gen = None
+    
     try:
         # Ensure we have a model
         if not st.session_state.model_name:
@@ -649,22 +781,26 @@ async def send_message(user_input: str, response_placeholder):
         messages = build_context_messages(current_messages, system_prompt, user_input)
         
         # Stream response with retry
-        full_response = ""
         start_time = time.time()
         max_retries = 2
         image_ready = is_image_gen_ready()  # Check if ComfyUI is actually configured
         
         for attempt in range(max_retries):
             try:
-                async for chunk in connector.chat_stream_raw(messages):
+                stream_gen = connector.chat_stream_raw(messages)
+                async for chunk in stream_gen:
                     full_response += chunk
                     # Show streaming - only show image placeholder if ComfyUI is ready
                     if image_ready:
-                        display = re.sub(r'\[SUGGEST_IMAGE:[^\]]*\]?', '\n\n🎨 *Preparing image suggestion...*', full_response)
+                        display = IMAGE_SUGGEST_STREAMING_PATTERN.sub('\n\n🎨 *Preparing image suggestion...*', full_response)
                     else:
-                        display = re.sub(r'\[SUGGEST_IMAGE:[^\]]*\]', '', full_response)
+                        display = IMAGE_SUGGEST_PATTERN.sub('', full_response)
                     response_placeholder.markdown(display + "▌")
                 break  # Success, exit retry loop
+            except StopAsyncIteration:
+                break  # Normal end of stream
+            except GeneratorExit:
+                break  # User navigated away
             except Exception as e:
                 if attempt < max_retries - 1:
                     response_placeholder.markdown("*Connecting...*")
@@ -672,6 +808,14 @@ async def send_message(user_input: str, response_placeholder):
                     full_response = ""
                 else:
                     raise e
+            finally:
+                # Properly close the async generator
+                if stream_gen is not None:
+                    try:
+                        await stream_gen.aclose()
+                    except:
+                        pass
+                    stream_gen = None
         
         elapsed = time.time() - start_time
         
@@ -694,7 +838,11 @@ async def send_message(user_input: str, response_placeholder):
         
         add_message(msg_data)
         
-        # Auto-save conversations
+        # Memory management: trim session
+        archetype = st.session_state.archetype
+        trim_session_history(archetype)
+        
+        # Save after every message for reliability
         save_conversations()
         
         # Update display
@@ -707,6 +855,13 @@ async def send_message(user_input: str, response_placeholder):
             "content": f"❌ {error_msg}"
         })
         response_placeholder.error(error_msg)
+    finally:
+        # Final cleanup of async generator
+        if stream_gen is not None:
+            try:
+                await stream_gen.aclose()
+            except:
+                pass
 
 
 # ============================================================================
@@ -923,6 +1078,58 @@ def main():
                 st.session_state.connection_checked = False
                 st.rerun()
         
+        # Incognito Mode - prominent toggle with immediate visual feedback
+        incognito_on = st.toggle(
+            "🕵️ Incognito Mode",
+            st.session_state.incognito_mode,
+            help="When ON, this chat won't be saved to history",
+            key="incognito_toggle"
+        )
+        
+        # If toggle changed, update state and rerun to apply CSS
+        if incognito_on != st.session_state.incognito_mode:
+            st.session_state.incognito_mode = incognito_on
+            st.rerun()
+        
+        if st.session_state.incognito_mode:
+            st.caption("🔒 Nothing is being saved")
+            # Apply dark sidebar CSS for incognito mode
+            st.markdown("""
+            <style>
+            [data-testid="stSidebar"] > div:first-child {
+                background-color: #1a1a2e !important;
+            }
+            [data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
+            [data-testid="stSidebar"] label,
+            [data-testid="stSidebar"] .stMarkdown,
+            [data-testid="stSidebar"] span,
+            [data-testid="stSidebar"] p {
+                color: #e0e0e0 !important;
+            }
+            [data-testid="stSidebar"] h1,
+            [data-testid="stSidebar"] h2,
+            [data-testid="stSidebar"] h3 {
+                color: #ffffff !important;
+            }
+            [data-testid="stSidebar"] button {
+                background-color: #2d2d44 !important;
+                border-color: #404060 !important;
+                color: #e0e0e0 !important;
+            }
+            [data-testid="stSidebar"] button:hover {
+                background-color: #3d3d5c !important;
+                border-color: #5050aa !important;
+            }
+            [data-testid="stSidebar"] hr {
+                border-color: #404060 !important;
+            }
+            [data-testid="stSidebar"] [data-testid="stExpander"] {
+                background-color: #2d2d44 !important;
+                border-color: #404060 !important;
+            }
+            </style>
+            """, unsafe_allow_html=True)
+        
         st.divider()
         
         # Companion Selection - Personal and warm
@@ -1028,12 +1235,26 @@ def main():
             # Image Generation
             st.markdown("**🎨 Image Generation**")
             
-            st.session_state.config.enable_image_gen = st.toggle(
+            enable_img = st.toggle(
                 "Enable Images",
-                st.session_state.config.enable_image_gen
+                st.session_state.config.enable_image_gen,
+                key="enable_images_toggle"
             )
+            if enable_img != st.session_state.config.enable_image_gen:
+                st.session_state.config.enable_image_gen = enable_img
+                st.rerun()
             
             if st.session_state.config.enable_image_gen:
+                show_prompts = st.toggle(
+                    "Show image prompts",
+                    st.session_state.show_image_prompts,
+                    help="Show the AI's image description before generating",
+                    key="show_prompts_toggle"
+                )
+                if show_prompts != st.session_state.show_image_prompts:
+                    st.session_state.show_image_prompts = show_prompts
+                    st.rerun()
+                
                 comfyui_url = st.text_input(
                     "ComfyUI URL",
                     st.session_state.config.comfyui_url,
@@ -1073,7 +1294,7 @@ def main():
             
             col1, col2 = st.columns(2)
             with col1:
-                if st.button("💾 Save All", use_container_width=True, help="Save conversations to disk"):
+                if st.button("💾 Save All", use_container_width=True, help="Save conversations to disk", disabled=st.session_state.incognito_mode):
                     if save_conversations():
                         st.success("Saved!")
                     else:
@@ -1089,14 +1310,114 @@ def main():
                     use_container_width=True,
                     help="Download current chat as JSON"
                 )
+            
+            st.markdown("")
+            
+            # Gallery Section
+            st.markdown("**🖼️ Gallery**")
+            
+            show_all_images = st.toggle(
+                "Show all personas",
+                False,
+                key="gallery_show_all",
+                help="Show images from all companions"
+            )
+            
+            if show_all_images:
+                saved_images = get_saved_images()  # All personas
+            else:
+                saved_images = get_saved_images(st.session_state.archetype)  # Current only
+            
+            if saved_images:
+                st.caption(f"📷 {len(saved_images)} saved images")
+                
+                # Show thumbnails in a grid (max 6)
+                display_imgs = saved_images[:6]
+                cols = st.columns(3)
+                for i, img_data in enumerate(display_imgs):
+                    with cols[i % 3]:
+                        try:
+                            img_bytes = load_image_bytes(img_data["path"])
+                            if img_bytes:
+                                st.image(img_bytes, width=70)
+                                st.caption(f"{img_data['archetype'][:3]}")
+                        except:
+                            st.caption("🖼️")
+                
+                if len(saved_images) > 6:
+                    st.caption(f"...+{len(saved_images) - 6} more")
+                
+                col1, col2 = st.columns(2)
+                with col1:
+                    # Download All as ZIP
+                    if st.button("📥 ZIP All", key="download_all_images", use_container_width=True):
+                        import zipfile
+                        import io
+                        
+                        zip_buffer = io.BytesIO()
+                        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+                            for img_data in saved_images:
+                                img_bytes = load_image_bytes(img_data["path"])
+                                if img_bytes:
+                                    zf.writestr(
+                                        f"{img_data['archetype']}/{img_data['path'].name}",
+                                        img_bytes
+                                    )
+                        zip_buffer.seek(0)
+                        st.session_state.zip_ready = zip_buffer.getvalue()
+                    
+                    if st.session_state.get("zip_ready"):
+                        st.download_button(
+                            "💾 Save ZIP",
+                            st.session_state.zip_ready,
+                            f"whisper_images_{int(time.time())}.zip",
+                            "application/zip",
+                            use_container_width=True,
+                            key="save_zip_btn"
+                        )
+                
+                with col2:
+                    # Open folder button
+                    if st.button("📂 Open", key="open_images_folder", use_container_width=True, help="Open images folder"):
+                        import subprocess
+                        subprocess.run(["open", str(IMAGES_BASE_DIR)])
+                        st.toast(f"📂 Opened {IMAGES_BASE_DIR}")
+            else:
+                st.caption("No saved images yet")
         
         st.divider()
         
-        if st.button("🗑️ Clear Chat", use_container_width=True):
-            # Clear only current archetype's chat
-            st.session_state.chat_histories[st.session_state.archetype] = []
-            st.session_state.pending_image = None
-            st.rerun()
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("🗑️ Clear Chat", use_container_width=True, help="Clear current companion's chat"):
+                # Clear only current archetype's chat
+                st.session_state.chat_histories[st.session_state.archetype] = []
+                st.session_state.pending_image = None
+                st.rerun()
+        
+        with col2:
+            if st.button("🗑️ Clear All", use_container_width=True, type="secondary", help="Delete ALL chat data"):
+                st.session_state.show_clear_all_confirm = True
+        
+        # Confirmation dialog for Clear All
+        if st.session_state.get("show_clear_all_confirm", False):
+            st.warning("⚠️ This will delete ALL chat history for ALL companions. This cannot be undone.")
+            c1, c2 = st.columns(2)
+            with c1:
+                if st.button("✅ Yes, delete all", use_container_width=True, type="primary"):
+                    # Clear all chat histories
+                    for arch in st.session_state.chat_histories:
+                        st.session_state.chat_histories[arch] = []
+                    st.session_state.pending_image = None
+                    # Delete saved file
+                    if os.path.exists(CHAT_SAVE_FILE):
+                        os.remove(CHAT_SAVE_FILE)
+                    st.session_state.show_clear_all_confirm = False
+                    st.rerun()
+            with c2:
+                if st.button("❌ Cancel", use_container_width=True):
+                    st.session_state.show_clear_all_confirm = False
+                    st.rerun()
     
     # ==================== MAIN CHAT ====================
     
@@ -1170,53 +1491,89 @@ def main():
             asyncio.run(send_message(starter_text, response_placeholder))
         st.rerun()
     
-    # Display existing messages
-    for idx, msg in enumerate(current_messages):
+    # Display existing messages (with limit for performance)
+    display_messages = current_messages
+    total_messages = len(current_messages)
+    
+    # If too many messages, show only recent ones with a "load more" option
+    if total_messages > MAX_DISPLAY_MESSAGES:
+        # Show indicator that older messages exist
+        older_count = total_messages - MAX_DISPLAY_MESSAGES
+        st.info(f"📜 {older_count} older messages not shown. Clear chat to free memory, or export to save.")
+        display_messages = current_messages[-MAX_DISPLAY_MESSAGES:]
+        # Adjust indices for the sliced list
+        idx_offset = total_messages - MAX_DISPLAY_MESSAGES
+    else:
+        idx_offset = 0
+    
+    for idx, msg in enumerate(display_messages):
+        actual_idx = idx + idx_offset  # For unique keys
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
             
-            # Show generated image if exists
-            if msg.get("image_bytes"):
-                st.image(msg["image_bytes"], width=350)
+            # Show generated image if exists (from memory or disk)
+            image_bytes = msg.get("image_bytes")
+            
+            # If cleared from memory but saved to disk, load from disk
+            if not image_bytes and msg.get("image_saved_path"):
+                try:
+                    saved_path = Path(msg["image_saved_path"])
+                    if saved_path.exists():
+                        image_bytes = load_image_bytes(saved_path)
+                except:
+                    pass
+            
+            if image_bytes:
+                st.image(image_bytes, width=350)
                 col1, col2 = st.columns([1, 1])
                 with col1:
-                    if st.button("🔍 View", key=f"view_{idx}", use_container_width=True):
+                    if st.button("🔍 View", key=f"view_{actual_idx}", use_container_width=True):
                         view_image_dialog(
-                            msg["image_bytes"],
+                            image_bytes,
                             msg.get("image_prompt", ""),
                             msg.get("image_filename", "image.png")
                         )
                 with col2:
                     st.download_button(
                         "📥",
-                        msg["image_bytes"],
+                        image_bytes,
                         msg.get("image_filename", "image.png"),
                         "image/png",
-                        key=f"dl_{idx}",
+                        key=f"dl_{actual_idx}",
                         use_container_width=True
                     )
+            elif msg.get("image_cleared") or msg.get("image_saved_path"):
+                # Image was generated but file not found
+                st.caption("🖼️ *Image file not found*")
             
             # Show image suggestion (2-step flow)
-            if msg.get("image_suggestion") and not msg.get("image_bytes") and not msg.get("image_declined"):
+            if msg.get("image_suggestion") and not image_bytes and not msg.get("image_declined"):
                 prompt = msg["image_suggestion"]
                 
                 st.markdown("---")
-                st.markdown(f"🎨 **I can create this image:**")
-                st.info(f'"{prompt}"')
+                if st.session_state.show_image_prompts:
+                    st.markdown(f"🎨 **Image idea:**")
+                    st.caption(f'"{prompt}"')
+                else:
+                    st.markdown("🎨 **I have an image idea for you**")
                 
                 col1, col2, col3 = st.columns([1, 1, 2])
                 with col1:
-                    if st.button("✅ Create", key=f"gen_{idx}", type="primary", use_container_width=True):
-                        # Store archetype with pending image to handle switching
+                    if st.button("✅ Accept", key=f"gen_{actual_idx}", type="primary", use_container_width=True):
+                        # Store prompt only - find message by prompt to avoid index issues
                         st.session_state.pending_image = {
-                            "prompt": prompt, 
-                            "msg_idx": idx,
+                            "prompt": prompt,
                             "archetype": st.session_state.archetype
                         }
                         st.rerun()
                 with col2:
-                    if st.button("❌ Skip", key=f"skip_{idx}", use_container_width=True):
-                        current_messages[idx]["image_declined"] = True
+                    if st.button("❌ Skip", key=f"skip_{actual_idx}", use_container_width=True):
+                        # Find message by prompt to avoid index mismatch
+                        for msg in current_messages:
+                            if msg.get("image_suggestion") == prompt and not msg.get("image_bytes") and not msg.get("image_declined"):
+                                msg["image_declined"] = True
+                                break
+                        save_conversations()
                         st.rerun()
     
     # Handle pending image generation
@@ -1245,13 +1602,36 @@ def main():
                     )
                     
                     if success and image_bytes:
-                        filename = f"{st.session_state.personality}_{int(time.time())}.png"
+                        filename = f"{st.session_state.archetype}_{int(time.time())}.png"
                         
-                        # Update the original message with the image
-                        current_messages[pending["msg_idx"]]["image_bytes"] = image_bytes
-                        current_messages[pending["msg_idx"]]["image_prompt"] = pending["prompt"]
-                        current_messages[pending["msg_idx"]]["image_filename"] = filename
-                        status.empty()
+                        # AUTO-SAVE to disk (organized by persona)
+                        saved_path = save_image_to_disk(
+                            image_bytes,
+                            st.session_state.archetype,
+                            pending["prompt"]
+                        )
+                        
+                        # Find the message with this image suggestion (by prompt match)
+                        target_msg = None
+                        for msg in current_messages:
+                            if msg.get("image_suggestion") == pending["prompt"] and not msg.get("image_bytes"):
+                                target_msg = msg
+                                break
+                        
+                        if target_msg:
+                            target_msg["image_bytes"] = image_bytes
+                            target_msg["image_prompt"] = pending["prompt"]
+                            target_msg["image_filename"] = filename
+                            target_msg["image_saved_path"] = str(saved_path)
+                            save_conversations()
+                            status.success(f"✅ Saved to ~/Whisper/images/{st.session_state.archetype}/")
+                            time.sleep(1)
+                            status.empty()
+                        else:
+                            # Message not found - still save image to disk at least
+                            status.warning("⚠️ Image saved to disk but couldn't attach to message")
+                            time.sleep(2)
+                            status.empty()
                     else:
                         status.error(f"❌ {message}")
                 except Exception as e:

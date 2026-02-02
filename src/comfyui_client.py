@@ -150,7 +150,7 @@ class ComfyUIClient:
                 if status_callback:
                     status_callback("Generating...")
                 
-                for _ in range(120):
+                for i in range(120):
                     await asyncio.sleep(1.5)
                     
                     history_resp = await client.get(f"{base_url}/history/{prompt_id}")
@@ -158,31 +158,68 @@ class ComfyUIClient:
                     if history_resp.status_code == 200:
                         history = history_resp.json()
                         if prompt_id in history:
+                            # Check status
+                            status_data = history[prompt_id].get("status", {})
+                            is_completed = status_data.get("completed", False) or status_data.get("status_str") == "success"
+                            
                             outputs = history[prompt_id].get("outputs", {})
                             
+                            # Debug: Log what we found
+                            if status_callback and is_completed:
+                                status_callback(f"Found {len(outputs)} output nodes")
+                            
+                            # Look for images in outputs
                             for node_id, node_output in outputs.items():
                                 images = node_output.get("images", [])
+                                # Also check for 'gifs' key used by some nodes
+                                if not images:
+                                    images = node_output.get("gifs", [])
+                                
                                 if images:
                                     img = images[0]
                                     filename = img.get("filename")
                                     subfolder = img.get("subfolder", "")
+                                    img_type = img.get("type", "output")
                                     
-                                    img_url = f"{base_url}/view?filename={filename}"
+                                    # Build image URL with type parameter
+                                    img_url = f"{base_url}/view?filename={filename}&type={img_type}"
                                     if subfolder:
                                         img_url += f"&subfolder={subfolder}"
                                     
+                                    if status_callback:
+                                        status_callback(f"Downloading: {filename}")
+                                    
                                     img_resp = await client.get(img_url)
-                                    if img_resp.status_code == 200:
-                                        return True, "Image generated", img_resp.content
+                                    
+                                    if status_callback:
+                                        status_callback(f"Download status: {img_resp.status_code}, size: {len(img_resp.content)} bytes")
+                                    
+                                    if img_resp.status_code == 200 and len(img_resp.content) > 100:
+                                        return True, f"Image: {filename}", img_resp.content
+                                    elif img_resp.status_code == 200:
+                                        return False, f"Image too small ({len(img_resp.content)} bytes) - may be error", None
+                                    else:
+                                        return False, f"Download failed: HTTP {img_resp.status_code}", None
                             
-                            return False, "No images in output", None
+                            # Only fail if workflow completed but no images found
+                            if is_completed:
+                                # Debug: Return info about what outputs we found
+                                output_info = []
+                                for node_id, node_output in outputs.items():
+                                    keys = list(node_output.keys())
+                                    output_info.append(f"Node {node_id}: {keys}")
+                                
+                                if not outputs:
+                                    return False, "Workflow completed but outputs dict is empty", None
+                                else:
+                                    return False, f"No images found. Outputs: {'; '.join(output_info[:3])}", None
                 
                 return False, "Generation timed out", None
                 
         except httpx.ConnectError:
             return False, "Cannot connect to ComfyUI", None
         except Exception as e:
-            return False, f"Error: {str(e)[:50]}", None
+            return False, f"Error: {str(e)[:100]}", None
     
     def _build_workflow(self, prompt: str) -> dict:
         """Build workflow by injecting prompt into cached/fetched workflow."""
