@@ -513,6 +513,11 @@ def init_session():
     if st.session_state.generating_image and st.session_state.pending_image is None:
         st.session_state.generating_image = False
     
+    # Also reset if pending_image exists but generating_image is True (stuck state)
+    # This means a previous generation attempt failed silently
+    if st.session_state.pending_image and st.session_state.generating_image:
+        st.session_state.generating_image = False  # Allow retry
+    
     # Initialize chat histories for each archetype
     if not st.session_state.chat_histories:
         # Try to load saved conversations (unless incognito mode is on)
